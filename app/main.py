@@ -204,6 +204,19 @@ async def ensure_pi_chat(user: UserConfig) -> str:
         status, _ = await owui_request(user, "GET", f"/api/v1/chats/{chat_id}")
         if status == 200:
             return chat_id
+    # look for an existing "Pi" chat before creating another one
+    status, chats = await owui_request(user, "GET", "/api/v1/chats/?page=1")
+    if status == 200:
+        items = chats if isinstance(chats, list) else (chats.get("chats") if isinstance(chats, dict) else [])
+        for c in items or []:
+            if isinstance(c, dict) and c.get("title") == "Pi":
+                chat_id = c.get("id")
+                if chat_id:
+                    async with _state_lock:
+                        _state.setdefault(user.email, {})["chat_id"] = chat_id
+                        _save_state()
+                    log.info("adopted existing Pi chat %s for %s", chat_id, user.email)
+                    return chat_id
     status, body = await owui_request(
         user, "POST", "/api/v1/chats/new",
         {"chat": {"title": "Pi", "models": ["pi"], "messages": [], "history": {"messages": {}, "currentId": None}}, "folder_id": None},
