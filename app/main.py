@@ -98,7 +98,7 @@ def _bearer(authorization: str | None) -> str:
     return ""
 
 
-def require_bridge(authorization: str | None = None) -> None:
+def require_bridge(authorization: str | None = Header(default=None)) -> None:
     if BRIDGE_TOKEN and not hmac.compare_digest(_bearer(authorization), BRIDGE_TOKEN):
         raise HTTPException(status_code=401, detail="invalid bridge token")
 
