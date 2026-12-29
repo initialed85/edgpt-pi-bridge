@@ -148,7 +148,7 @@ class NotifyReq(BaseModel):
 async def start_turn(user: UserConfig, text: str) -> dict:
     turn_id = f"{TURN_ID_PREFIX}-{user.name}-{uuid.uuid4().hex[:16]}"
     status, body = await gateway_request(
-        user, "POST", "/v1/prompt", {"id": turn_id, "text": text, "deliverAs": "followUp"}
+        user, "POST", "/v1/prompt", {"id": turn_id, "text": text, "deliverAs": "steer"}
     )
     if status not in (200, 202):
         raise HTTPException(status_code=502, detail=f"pi gateway rejected prompt ({status}): {body}")
