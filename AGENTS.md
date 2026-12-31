@@ -8,3 +8,5 @@ Thin coordinator between Open WebUI (edgpt) and per-user long-lived Pi pods in s
 - Turn ids are `owui-<user>-<uuid>` so the user can be recovered statelessly when polling.
 
 - Delivery preference is `steer`: subsequent OWUI messages join the active Pi run (deliverAs=steer), not followUp queue; gateway returns the active turnId when folded and aliases our turn id to it.
+
+- `/v1/notify` supports `files[]` (base64 -> OWUI `/api/v1/files/?process=false`, then one assistant message with flat file descriptors; 10 MiB/file, 25 MiB/message -> 413) and an optional `activity[]` rendered as one collapsed `<details>` block (last 20 steps / ~4 KiB; text-only path unchanged).
