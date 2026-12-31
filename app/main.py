@@ -2,9 +2,12 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import hmac
+import html
 import json
 import logging
+import mimetypes
 import os
 import time
 import uuid
@@ -24,6 +27,12 @@ BRIDGE_TOKEN = os.environ.get("EDGPT_BRIDGE_TOKEN", "")
 STATE_DIR = Path(os.environ.get("EDGPT_STATE_DIR", "/app/data"))
 STATE_FILE = STATE_DIR / "state.json"
 TURN_ID_PREFIX = "owui"
+
+MAX_FILE_BYTES = 10 * 1024 * 1024
+MAX_FILES_TOTAL_BYTES = 25 * 1024 * 1024
+MAX_ACTIVITY_STEPS = 20
+MAX_ACTIVITY_CHARS = 4096
+APP_VERSION = "0.2.0"
 
 
 @dataclass
@@ -55,7 +64,7 @@ def load_users() -> dict[str, UserConfig]:
 USERS = load_users()
 USERS_BY_TOKEN = {u.outbound_token: u for u in USERS.values()}
 
-app = FastAPI(title="edgpt-pi-bridge", version="0.1.0")
+app = FastAPI(title="edgpt-pi-bridge", version=APP_VERSION)
 _http: httpx.AsyncClient | None = None
 _state: dict[str, Any] = {}
 _state_lock = asyncio.Lock()
@@ -141,8 +150,66 @@ class AskReq(PromptReq):
     timeout_s: float = 300.0
 
 
+class NotifyFile(BaseModel):
+    name: str = Field(..., min_length=1, max_length=255)
+    content_type: str | None = None
+    data_b64: str = Field(..., min_length=1)
+
+
+class ActivityStep(BaseModel):
+    name: str = Field(..., min_length=1, max_length=120)
+    summary: str | None = Field(default=None, max_length=600)
+    ok: bool | None = None
+    duration_ms: float | None = None
+
+
 class NotifyReq(BaseModel):
-    text: str = Field(..., min_length=1, max_length=20000)
+    text: str | None = Field(default=None, max_length=20000)
+    files: list[NotifyFile] = Field(default_factory=list)
+    activity: list[ActivityStep] | None = None
+
+
+def format_activity(steps: list[ActivityStep] | None) -> str:
+    """Render a compact collapsible activity block, capped at 20 steps / ~4 KiB."""
+    if not steps:
+        return ""
+    picked = list(steps[-MAX_ACTIVITY_STEPS:])
+
+    def render(ss: list[ActivityStep]) -> str:
+        lines: list[str] = []
+        total_ms = 0.0
+        for s in ss:
+            name = html.escape((s.name or "tool").strip()).replace("`", "\\`") or "tool"
+            parts = [f"`{name}`"]
+            summary = " ".join((s.summary or "").split()).strip()
+            if summary:
+                if len(summary) > 200:
+                    summary = summary[:199].rstrip() + "…"
+                parts.append(html.escape(summary))
+            if s.ok is True:
+                parts.append("ok")
+            elif s.ok is False:
+                parts.append("error")
+            if s.duration_ms is not None:
+                ms = max(0.0, float(s.duration_ms))
+                total_ms += ms
+                parts.append(f"{ms / 1000:.1f}s")
+            lines.append("- " + " — ".join(parts))
+        count = len(ss)
+        word = "tool" if count == 1 else "tools"
+        return (
+            f"<details><summary>Activity · {count} {word} · {total_ms / 1000:.1f}s</summary>\n\n"
+            + "\n".join(lines)
+            + "\n\n</details>"
+        )
+
+    while len(picked) > 1:
+        block = render(picked)
+        if len(block) <= MAX_ACTIVITY_CHARS:
+            return block
+        picked = picked[1:]
+    block = render(picked)
+    return block if len(block) <= MAX_ACTIVITY_CHARS else block[: MAX_ACTIVITY_CHARS - 1] + "…"
 
 
 async def start_turn(user: UserConfig, text: str) -> dict:
@@ -197,6 +264,49 @@ async def owui_request(user: UserConfig, method: str, path: str, json_body: dict
     return r.status_code, body
 
 
+async def owui_upload_file(user: UserConfig, name: str, content_type: str, data: bytes) -> dict:
+    """Upload bytes to OWUI files with process=false (no RAG/extension check), returning the file record."""
+    assert _http is not None
+    if not user.owui_api_key:
+        raise HTTPException(status_code=500, detail=f"no OWUI API key configured for {user.name}")
+    url = f"{OWUI_BASE_URL}/api/v1/files/?process=false"
+    headers = {"Authorization": f"Bearer {user.owui_api_key}"}
+    try:
+        r = await _http.post(url, headers=headers, files={"file": (name, data, content_type)}, timeout=60.0)
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"open-webui file upload failed for {name}: {exc}") from exc
+    try:
+        body = r.json()
+    except Exception:
+        body = r.text[:500]
+    if r.status_code != 200 or not isinstance(body, dict) or not body.get("id"):
+        raise HTTPException(status_code=502, detail=f"open-webui file upload failed for {name} ({r.status_code}): {body}")
+    return body
+
+
+def file_descriptor(uploaded: dict, original_name: str, fallback_ct: str) -> dict:
+    file_id = uploaded["id"]
+    meta = uploaded.get("meta") or {}
+    ct = meta.get("content_type") or fallback_ct or mimetypes.guess_type(original_name)[0] or "application/octet-stream"
+    if ct.startswith("image/"):
+        kind = "image"
+    elif ct.startswith("video/"):
+        kind = "video"
+    else:
+        kind = "file"
+    desc: dict[str, Any] = {
+        "type": kind,
+        "id": file_id,
+        "url": f"/api/v1/files/{file_id}/content",
+        "name": original_name or uploaded.get("filename") or file_id,
+        "content_type": ct,
+    }
+    size = meta.get("size")
+    if isinstance(size, (int, float)):
+        desc["size"] = int(size)
+    return desc
+
+
 async def ensure_pi_chat(user: UserConfig) -> str:
     async with _state_lock:
         chat_id = (_state.get(user.email) or {}).get("chat_id")
@@ -236,7 +346,14 @@ async def ensure_pi_chat(user: UserConfig) -> str:
     return chat_id
 
 
-async def append_message(user: UserConfig, text: str, role: str = "assistant", model: str = "pi") -> dict:
+async def append_message(
+    user: UserConfig,
+    text: str | None,
+    role: str = "assistant",
+    model: str = "pi",
+    files: list[dict] | None = None,
+    activity: list[ActivityStep] | None = None,
+) -> dict:
     chat_id = await ensure_pi_chat(user)
     status, chat = await owui_request(user, "GET", f"/api/v1/chats/{chat_id}")
     if status != 200 or not isinstance(chat, dict):
@@ -244,16 +361,22 @@ async def append_message(user: UserConfig, text: str, role: str = "assistant", m
     history = (chat.get("chat") or {}).get("history") or {}
     current_id = history.get("currentId") or chat.get("current_message_id")
     msg_id = str(uuid.uuid4())
-    message = {
+    content = (text or "").strip()
+    block = format_activity(activity)
+    if block:
+        content = f"{content}\n\n{block}" if content else block
+    message: dict[str, Any] = {
         "id": msg_id,
         "parentId": current_id,
         "childrenIds": [],
         "role": role,
-        "content": text,
+        "content": content,
         "model": model if role == "assistant" else None,
         "timestamp": int(time.time()),
         "done": True,
     }
+    if files:
+        message["files"] = files
     status, body = await owui_request(user, "POST", f"/api/v1/chats/{chat_id}/messages", {"messages": {msg_id: message}})
     if status != 200:
         raise HTTPException(status_code=502, detail=f"could not append Pi chat message ({status}): {body}")
@@ -262,13 +385,16 @@ async def append_message(user: UserConfig, text: str, role: str = "assistant", m
         await owui_request(user, "POST", f"/api/v1/chats/{chat_id}/unread")
     except Exception:
         pass
-    log.info("appended message %s to Pi chat %s for %s (len=%d)", msg_id, chat_id, user.email, len(text))
+    log.info(
+        "appended message %s to Pi chat %s for %s (chars=%d files=%d activity=%d)",
+        msg_id, chat_id, user.email, len(content), len(files or []), len(activity or []),
+    )
     return {"chat_id": chat_id, "message_id": msg_id}
 
 
 @app.get("/health")
 async def health() -> dict:
-    return {"status": "ok", "users": sorted(USERS.keys()), "owui": OWUI_BASE_URL}
+    return {"status": "ok", "version": APP_VERSION, "users": sorted(USERS.keys()), "owui": OWUI_BASE_URL}
 
 
 @app.post("/v1/prompt", dependencies=[Depends(require_bridge)])
@@ -295,7 +421,50 @@ async def notify(req: NotifyReq, request: Request) -> dict:
     u = USERS_BY_TOKEN.get(token)
     if not u:
         raise HTTPException(status_code=401, detail="invalid per-user bridge token")
-    return await append_message(u, req.text, role="assistant", model="pi")
+
+    raw_text = (req.text or "").strip()
+    if not raw_text and not req.files:
+        raise HTTPException(status_code=400, detail="notify needs text and/or files")
+    if len(req.files) > 10:
+        raise HTTPException(status_code=400, detail="notify accepts at most 10 files")
+
+    decoded: list[tuple[str, str, bytes]] = []
+    total = 0
+    for f in req.files:
+        name = Path(f.name).name
+        if not name or name in (".", ".."):
+            raise HTTPException(status_code=400, detail=f"invalid file name {f.name!r}")
+        try:
+            data = base64.b64decode(f.data_b64, validate=True)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"invalid base64 for file {name!r}") from exc
+        if not data:
+            raise HTTPException(status_code=400, detail=f"file {name!r} is empty")
+        if len(data) > MAX_FILE_BYTES:
+            raise HTTPException(
+                status_code=413,
+                detail=f"file {name!r} is {len(data)} bytes, exceeds 10 MiB per-file limit",
+            )
+        total += len(data)
+        if total > MAX_FILES_TOTAL_BYTES:
+            raise HTTPException(
+                status_code=413,
+                detail=f"files total {total} bytes, exceeds 25 MiB per-message limit",
+            )
+        ct = f.content_type or mimetypes.guess_type(name)[0] or "application/octet-stream"
+        decoded.append((name, ct, data))
+
+    descriptors: list[dict] = []
+    for name, ct, data in decoded:
+        uploaded = await owui_upload_file(u, name, ct, data)
+        descriptors.append(file_descriptor(uploaded, name, ct))
+
+    result = await append_message(
+        u, raw_text, role="assistant", model="pi", files=descriptors, activity=req.activity,
+    )
+    if descriptors:
+        result["files"] = descriptors
+    return result
 
 
 @app.post("/v1/chat/ensure", dependencies=[Depends(require_bridge)])
