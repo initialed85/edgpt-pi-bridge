@@ -9,6 +9,7 @@ import json
 import logging
 import mimetypes
 import os
+import re
 import time
 import uuid
 from dataclasses import dataclass
@@ -32,7 +33,7 @@ MAX_FILE_BYTES = 10 * 1024 * 1024
 MAX_FILES_TOTAL_BYTES = 25 * 1024 * 1024
 MAX_ACTIVITY_STEPS = 20
 MAX_ACTIVITY_CHARS = 4096
-APP_VERSION = "0.2.0"
+APP_VERSION = "0.2.1"
 
 
 @dataclass
@@ -169,8 +170,26 @@ class NotifyReq(BaseModel):
     activity: list[ActivityStep] | None = None
 
 
+def _clean_line(value: Any, max_len: int) -> str:
+    if value is None:
+        return ""
+    text = str(value).replace("\r\n", "\n").replace("\r", "\n")
+    lines = [ln.strip() for ln in text.split("\n") if ln.strip()]
+    if not lines:
+        return ""
+    line = html.unescape(lines[0])
+    line = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", line)
+    line = line.replace("`", "'").replace("<", "‹").replace(">", "›")
+    line = " ".join(line.split()).strip()
+    if line.lower() in ("", "none", "null", "undefined"):
+        return ""
+    if max_len > 0 and len(line) > max_len:
+        line = line[: max(1, max_len - 1)].rstrip() + "…"
+    return line
+
+
 def format_activity(steps: list[ActivityStep] | None) -> str:
-    """Render a compact collapsible activity block, capped at 20 steps / ~4 KiB."""
+    """Render one plain-markdown activity block (no raw HTML tags; survives mobile markdown)."""
     if not steps:
         return ""
     picked = list(steps[-MAX_ACTIVITY_STEPS:])
@@ -179,29 +198,34 @@ def format_activity(steps: list[ActivityStep] | None) -> str:
         lines: list[str] = []
         total_ms = 0.0
         for s in ss:
-            name = html.escape((s.name or "tool").strip()).replace("`", "\\`") or "tool"
-            parts = [f"`{name}`"]
-            summary = " ".join((s.summary or "").split()).strip()
-            if summary:
-                if len(summary) > 200:
-                    summary = summary[:199].rstrip() + "…"
-                parts.append(html.escape(summary))
+            name = _clean_line(s.name, 32) or "tool"
+            summary = _clean_line(s.summary, 60)
+            suffix: list[str] = []
             if s.ok is True:
-                parts.append("ok")
+                suffix.append("ok")
             elif s.ok is False:
-                parts.append("error")
+                suffix.append("error")
             if s.duration_ms is not None:
                 ms = max(0.0, float(s.duration_ms))
                 total_ms += ms
-                parts.append(f"{ms / 1000:.1f}s")
-            lines.append("- " + " — ".join(parts))
+                suffix.append(f"{ms / 1000:.1f}s")
+            fixed = len(f"- `{name}` — ") + sum(len(x) + 3 for x in suffix)
+            available = max(0, 80 - fixed - (3 if summary else 0))
+            if summary and available <= 0:
+                summary = ""
+            elif summary and len(summary) > available:
+                summary = summary[: max(1, available - 1)].rstrip() + "…"
+            parts = [f"`{name}`"]
+            if summary:
+                parts.append(summary)
+            parts.extend(suffix)
+            line = "- " + " — ".join(parts)
+            if len(line) > 80:
+                line = line[:79].rstrip() + "…"
+            lines.append(line)
         count = len(ss)
         word = "tool" if count == 1 else "tools"
-        return (
-            f"<details><summary>Activity · {count} {word} · {total_ms / 1000:.1f}s</summary>\n\n"
-            + "\n".join(lines)
-            + "\n\n</details>"
-        )
+        return f"---\n\n**Activity · {count} {word} · {total_ms / 1000:.1f}s**\n" + "\n".join(lines)
 
     while len(picked) > 1:
         block = render(picked)
@@ -210,7 +234,6 @@ def format_activity(steps: list[ActivityStep] | None) -> str:
         picked = picked[1:]
     block = render(picked)
     return block if len(block) <= MAX_ACTIVITY_CHARS else block[: MAX_ACTIVITY_CHARS - 1] + "…"
-
 
 async def start_turn(user: UserConfig, text: str) -> dict:
     turn_id = f"{TURN_ID_PREFIX}-{user.name}-{uuid.uuid4().hex[:16]}"

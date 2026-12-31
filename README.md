@@ -9,7 +9,7 @@ Endpoints (bearer `EDGPT_BRIDGE_TOKEN` unless noted):
 - `POST /v1/notify` `{text?, files?: [{name, content_type?, data_b64}], activity?: [{name, summary?, ok?, duration_ms?}]}`
   (per-user outbound token) -> uploads files with OWUI (`/api/v1/files/?process=false`), appends ONE assistant
   message to that user's OWUI "Pi" chat with flat `files` descriptors (`type: image/video/file`, `id`, `url`,
-  `name`, `content_type`) and optional collapsed `<details>` Activity block; marks unread; returns
+  `name`, `content_type`) and optional plain-markdown Activity block (`---` + bold `**Activity · N tools · Xs**` + bullet lines, no raw HTML so mobile renders it); marks unread; returns
   `{chat_id, message_id, files?}`. Caps: 10 MiB/file, 25 MiB/message -> HTTP 413 with explicit detail.
   Text-only notify behaves as before (no `files` key in response).
 - `POST /v1/chat/ensure` `{email}` -> find/create the OWUI "Pi" chat
